@@ -1,0 +1,891 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: "yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project files
+        run: |
+          mkdir -p .
+          cat > .gitignore <<'EOF_0'
+          .gradle/
+          build/
+          local.properties
+          .idea/
+          EOF_0
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.floatingclock.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.floatingclock.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_1
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:icon="@drawable/bg"
+                  android:label="الساعة العائمة"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".FloatingClockService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_clock_overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_2
+          mkdir -p app/src/main/java/com/floatingclock/app
+          cat > app/src/main/java/com/floatingclock/app/Core.kt <<'EOF_3'
+          package com.floatingclock.app
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.RelativeSizeSpan
+          import java.util.Calendar
+          import java.util.Locale
+          import java.util.TimeZone
+
+          fun c(v: Long): Int = v.toInt()
+
+          object Prefs {
+              fun of(ctx: Context): SharedPreferences = ctx.getSharedPreferences("clock", Context.MODE_PRIVATE)
+          }
+
+          data class Country(val name: String, val tz: String, val winterMin: Int)
+
+          val COUNTRIES = listOf(
+              Country("الأردن", "Asia/Amman", 120),
+              Country("وقت الجهاز", "", 0),
+              Country("فلسطين", "Asia/Gaza", 120),
+              Country("لبنان", "Asia/Beirut", 120),
+              Country("سوريا", "Asia/Damascus", 180),
+              Country("العراق", "Asia/Baghdad", 180),
+              Country("السعودية", "Asia/Riyadh", 180),
+              Country("الكويت", "Asia/Kuwait", 180),
+              Country("قطر", "Asia/Qatar", 180),
+              Country("البحرين", "Asia/Bahrain", 180),
+              Country("الإمارات", "Asia/Dubai", 240),
+              Country("عُمان", "Asia/Muscat", 240),
+              Country("اليمن", "Asia/Aden", 180),
+              Country("مصر", "Africa/Cairo", 120),
+              Country("ليبيا", "Africa/Tripoli", 120),
+              Country("تونس", "Africa/Tunis", 60),
+              Country("الجزائر", "Africa/Algiers", 60),
+              Country("المغرب", "Africa/Casablanca", 60),
+              Country("السودان", "Africa/Khartoum", 120),
+              Country("تركيا", "Europe/Istanbul", 180),
+              Country("إيران", "Asia/Tehran", 210),
+              Country("بريطانيا", "Europe/London", 0),
+              Country("فرنسا", "Europe/Paris", 60),
+              Country("ألمانيا", "Europe/Berlin", 60),
+              Country("إسبانيا", "Europe/Madrid", 60),
+              Country("إيطاليا", "Europe/Rome", 60),
+              Country("هولندا", "Europe/Amsterdam", 60),
+              Country("اليونان", "Europe/Athens", 120),
+              Country("روسيا (موسكو)", "Europe/Moscow", 180),
+              Country("أمريكا (نيويورك)", "America/New_York", -300),
+              Country("أمريكا (شيكاغو)", "America/Chicago", -360),
+              Country("أمريكا (لوس أنجلوس)", "America/Los_Angeles", -480),
+              Country("كندا (تورنتو)", "America/Toronto", -300),
+              Country("المكسيك", "America/Mexico_City", -360),
+              Country("البرازيل", "America/Sao_Paulo", -180),
+              Country("الأرجنتين", "America/Argentina/Buenos_Aires", -180),
+              Country("الهند", "Asia/Kolkata", 330),
+              Country("باكستان", "Asia/Karachi", 300),
+              Country("بنغلاديش", "Asia/Dhaka", 360),
+              Country("الصين", "Asia/Shanghai", 480),
+              Country("اليابان", "Asia/Tokyo", 540),
+              Country("كوريا الجنوبية", "Asia/Seoul", 540),
+              Country("إندونيسيا", "Asia/Jakarta", 420),
+              Country("ماليزيا", "Asia/Kuala_Lumpur", 480),
+              Country("سنغافورة", "Asia/Singapore", 480),
+              Country("أستراليا (سيدني)", "Australia/Sydney", 600),
+              Country("نيوزيلندا", "Pacific/Auckland", 720),
+              Country("جنوب أفريقيا", "Africa/Johannesburg", 120),
+              Country("نيجيريا", "Africa/Lagos", 60),
+              Country("كينيا", "Africa/Nairobi", 180)
+          )
+
+          val THEMES: List<IntArray> = listOf(
+              intArrayOf(c(0xFF272D3B), c(0xFF0B0D12)),
+              intArrayOf(c(0xFF2563EB), c(0xFF0EA5E9)),
+              intArrayOf(c(0xFF10B981), c(0xFF065F46)),
+              intArrayOf(c(0xFF7C3AED), c(0xFFDB2777)),
+              intArrayOf(c(0xFFF59E0B), c(0xFFB45309)),
+              intArrayOf(c(0xFF000000), c(0xFF000000))
+          )
+
+          data class ClockOut(val time: CharSequence, val country: String, val date: String)
+
+          object ClockCore {
+              private val DAYS = arrayOf("الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت")
+              private val MONTHS = arrayOf(
+                  "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+                  "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"
+              )
+
+              fun country(sp: SharedPreferences): Country =
+                  COUNTRIES[sp.getInt("country", 0).coerceIn(0, COUNTRIES.lastIndex)]
+
+              // mode: 0 = تلقائي (قاعدة بيانات المناطق الزمنية)، 1 = صيفي (+ساعة)، 2 = شتوي
+              private fun offsetMs(c: Country, mode: Int, now: Long): Long {
+                  if (mode == 0 || c.tz.isEmpty()) {
+                      val tz = if (c.tz.isEmpty()) TimeZone.getDefault() else TimeZone.getTimeZone(c.tz)
+                      return tz.getOffset(now).toLong()
+                  }
+                  return (c.winterMin + if (mode == 1) 60 else 0) * 60000L
+              }
+
+              fun render(sp: SharedPreferences, now: Long): ClockOut {
+                  val ctry = country(sp)
+                  val mode = sp.getInt("mode", 0)
+                  val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+                  cal.timeInMillis = now + offsetMs(ctry, mode, now)
+                  val h = cal.get(Calendar.HOUR_OF_DAY)
+                  val m = cal.get(Calendar.MINUTE)
+                  val s = cal.get(Calendar.SECOND)
+                  val h24 = sp.getBoolean("h24", true)
+                  val sec = sp.getBoolean("seconds", true)
+                  val hh = if (h24) h else (if (h % 12 == 0) 12 else h % 12)
+                  var t = if (h24) String.format(Locale.US, "%02d:%02d", hh, m)
+                  else String.format(Locale.US, "%d:%02d", hh, m)
+                  if (sec) t += String.format(Locale.US, ":%02d", s)
+                  val period = if (h24) "" else if (h < 12) " ص" else " م"
+                  val span = SpannableString(t + period)
+                  if (period.isNotEmpty()) {
+                      span.setSpan(RelativeSizeSpan(0.4f), t.length, t.length + period.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  }
+                  val date = "${DAYS[cal.get(Calendar.DAY_OF_WEEK) - 1]} ${cal.get(Calendar.DAY_OF_MONTH)} ${MONTHS[cal.get(Calendar.MONTH)]}"
+                  return ClockOut(span, ctry.name, date)
+              }
+          }
+          EOF_3
+          mkdir -p app/src/main/java/com/floatingclock/app
+          cat > app/src/main/java/com/floatingclock/app/FloatingClockService.kt <<'EOF_4'
+          package com.floatingclock.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.max
+
+          class FloatingClockService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.floatingclock.app.STOP"
+                  const val ACTION_UPDATE = "com.floatingclock.app.UPDATE"
+                  const val CHANNEL = "clock"
+              }
+
+              private lateinit var wm: WindowManager
+              private lateinit var sp: SharedPreferences
+              private var root: FrameLayout? = null
+              private lateinit var timeTv: TextView
+              private lateinit var subTv: TextView
+              private lateinit var bgImg: ImageView
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var scale: ScaleGestureDetector
+              private val handler = Handler(Looper.getMainLooper())
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      refreshText()
+                      handler.postDelayed(this, 1000 - System.currentTimeMillis() % 1000 + 5)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  sp = Prefs.of(this)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startForegroundCompat()
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (root == null) createView()
+                  applyStyle()
+                  refreshText()
+                  handler.removeCallbacks(tick)
+                  handler.post(tick)
+                  sp.edit().putBoolean("running", true).apply()
+                  return START_STICKY
+              }
+
+              private fun startForegroundCompat() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "الساعة العائمة", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val open = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stop = PendingIntent.getService(
+                      this, 1,
+                      Intent(this, FloatingClockService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val action = Notification.Action.Builder(
+                      Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                      "إيقاف الساعة", stop
+                  ).build()
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("الساعة العائمة تعمل")
+                      .setContentText("اضغط «إيقاف الساعة» لإغلاقها")
+                      .setContentIntent(open)
+                      .addAction(action)
+                      .setOngoing(true)
+                      .build()
+                  try {
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                      } else {
+                          startForeground(1, n)
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+
+              private fun createView() {
+                  val r = FrameLayout(this)
+                  bgImg = ImageView(this).apply {
+                      setImageResource(R.drawable.bg)
+                      scaleType = ImageView.ScaleType.CENTER_CROP
+                      // يحوّل الأسود في الصورة إلى شفاف ويُبقي الشعار الأبيض فقط
+                      colorFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+                          0f, 0f, 0f, 0f, 255f,
+                          0f, 0f, 0f, 0f, 255f,
+                          0f, 0f, 0f, 0f, 255f,
+                          0.299f, 0.587f, 0.114f, 0f, 0f
+                      )))
+                  }
+                  r.addView(bgImg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                  }
+                  timeTv = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                      fontFeatureSettings = "tnum"
+                      includeFontPadding = false
+                      gravity = Gravity.CENTER
+                      maxLines = 1
+                  }
+                  subTv = TextView(this).apply {
+                      setTextColor(c(0xCCFFFFFF))
+                      gravity = Gravity.CENTER
+                      maxLines = 1
+                      ellipsize = android.text.TextUtils.TruncateAt.END
+                  }
+                  col.addView(timeTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  col.addView(subTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  r.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+                  r.layoutDirection = View.LAYOUT_DIRECTION_LTR
+
+                  lp = WindowManager.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = sp.getInt("x", 80)
+                      y = sp.getInt("y", 300)
+                  }
+                  root = r
+
+                  scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      override fun onScale(d: ScaleGestureDetector): Boolean {
+                          val s = (sp.getFloat("size", 170f) * d.scaleFactor).coerceIn(90f, 380f)
+                          sp.edit().putFloat("size", s).apply()
+                          applyStyle()
+                          return true
+                      }
+                  })
+
+                  var ox = 0; var oy = 0; var dx = 0f; var dy = 0f
+                  r.setOnTouchListener { _, e ->
+                      scale.onTouchEvent(e)
+                      if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+                          ox = lp.x; oy = lp.y; dx = e.rawX; dy = e.rawY
+                      }
+                      if (scale.isInProgress || e.pointerCount > 1) return@setOnTouchListener true
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> { ox = lp.x; oy = lp.y; dx = e.rawX; dy = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = ox + (e.rawX - dx).toInt()
+                              lp.y = oy + (e.rawY - dy).toInt()
+                              wm.updateViewLayout(r, lp)
+                          }
+                          MotionEvent.ACTION_UP -> sp.edit().putInt("x", lp.x).putInt("y", lp.y).apply()
+                      }
+                      true
+                  }
+
+                  applyStyle()
+                  wm.addView(r, lp)
+              }
+
+              private fun applyStyle() {
+                  val r = root ?: return
+                  val d = resources.displayMetrics.density
+                  val size = sp.getFloat("size", 170f)
+                  val s = size * d
+                  val shape = sp.getInt("shape", 0)
+                  val theme = sp.getInt("theme", 0).coerceIn(0, THEMES.lastIndex)
+                  val op = sp.getFloat("alpha", 90f) / 100f
+
+                  val g = GradientDrawable(GradientDrawable.Orientation.TL_BR, THEMES[theme])
+                  when (shape) {
+                      2 -> g.shape = GradientDrawable.OVAL
+                      1 -> g.cornerRadius = s
+                      else -> g.cornerRadius = s * 0.14f
+                  }
+                  g.setStroke(max(1, d.toInt()), c(0x33FFFFFF))
+                  g.alpha = (op * 255).toInt()
+                  r.background = g
+                  r.clipToOutline = true
+
+                  val showLogo = theme == THEMES.lastIndex || sp.getBoolean("logo", true)
+                  bgImg.visibility = if (showLogo) View.VISIBLE else View.GONE
+                  bgImg.scaleType = if (shape == 2) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+                  bgImg.alpha = 0.45f * op
+                  subTv.maxLines = if (shape == 2) 2 else 1
+
+                  val padH = (s * (if (shape == 1) 0.10f else 0.08f)).toInt()
+                  val padV = (s * 0.07f).toInt()
+                  r.setPadding(padH, padV, padH, padV)
+
+                  lp.width = s.toInt()
+                  lp.height = if (shape == 2) s.toInt() else WindowManager.LayoutParams.WRAP_CONTENT
+
+                  val showSec = sp.getBoolean("seconds", true)
+                  timeTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, size * (if (showSec) 0.15f else 0.21f))
+                  subTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, max(9f, size * 0.065f))
+
+                  if (r.isAttachedToWindow) wm.updateViewLayout(r, lp)
+                  refreshText()
+              }
+
+              private fun refreshText() {
+                  if (root == null) return
+                  val o = ClockCore.render(sp, System.currentTimeMillis())
+                  timeTv.text = o.time
+                  subTv.text = if (sp.getInt("shape", 0) == 2) "${o.country}\n${o.date}" else "${o.country} · ${o.date}"
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(tick)
+                  root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                  root = null
+                  sp.edit().putBoolean("running", false).apply()
+                  super.onDestroy()
+              }
+          }
+          EOF_4
+          mkdir -p app/src/main/java/com/floatingclock/app
+          cat > app/src/main/java/com/floatingclock/app/MainActivity.kt <<'EOF_5'
+          package com.floatingclock.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var p: SharedPreferences
+              private var pendingStart = false
+              private lateinit var previewTime: TextView
+              private lateinit var previewSub: TextView
+              private val handler = Handler(Looper.getMainLooper())
+              private val tick = object : Runnable {
+                  override fun run() {
+                      val o = ClockCore.render(p, System.currentTimeMillis())
+                      previewTime.text = o.time
+                      previewSub.text = "${o.country} · ${o.date}"
+                      handler.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  p = Prefs.of(this)
+                  window.statusBarColor = Color.BLACK
+                  window.navigationBarColor = Color.BLACK
+                  setContentView(buildUi())
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(tick)
+                  if (pendingStart && Settings.canDrawOverlays(this)) {
+                      pendingStart = false
+                      startClock()
+                  }
+              }
+
+              override fun onPause() {
+                  handler.removeCallbacks(tick)
+                  super.onPause()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(color: Int, r: Int, stroke: Int = 0): GradientDrawable =
+                  GradientDrawable().apply {
+                      setColor(color)
+                      cornerRadius = dp(r).toFloat()
+                      if (stroke != 0) setStroke(dp(1), stroke)
+                  }
+
+              private fun changed() {
+                  if (p.getBoolean("running", false)) {
+                      startService(Intent(this, FloatingClockService::class.java).setAction(FloatingClockService.ACTION_UPDATE))
+                  }
+              }
+
+              private fun startClock() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      pendingStart = true
+                      Toast.makeText(this, "فعّل «العرض فوق التطبيقات» ثم ارجع للتطبيق", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  startForegroundService(Intent(this, FloatingClockService::class.java))
+                  Toast.makeText(this, "تم تشغيل الساعة العائمة", Toast.LENGTH_SHORT).show()
+                  moveTaskToBack(true)
+              }
+
+              private fun stopClock() {
+                  stopService(Intent(this, FloatingClockService::class.java))
+                  Toast.makeText(this, "تم إيقاف الساعة", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun card(title: String, content: View): LinearLayout {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = rounded(c(0x1FFFFFFF), 20, c(0x26FFFFFF))
+                      setPadding(dp(16), dp(14), dp(16), dp(16))
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+                  }
+                  box.addView(TextView(this).apply {
+                      text = title
+                      setTextColor(c(0xFFAEB6C4))
+                      textSize = 13f
+                      setPadding(0, 0, 0, dp(10))
+                  })
+                  box.addView(content)
+                  return box
+              }
+
+              private fun segmented(opts: List<String>, key: String): LinearLayout {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = rounded(c(0x26FFFFFF), 14)
+                      setPadding(dp(3), dp(3), dp(3), dp(3))
+                  }
+                  val tvs = opts.map { s ->
+                      TextView(this).apply {
+                          text = s
+                          gravity = Gravity.CENTER
+                          textSize = 14f
+                          setPadding(0, dp(10), 0, dp(10))
+                          layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                      }
+                  }
+                  fun refresh() {
+                      val cur = p.getInt(key, 0)
+                      tvs.forEachIndexed { i, t ->
+                          t.setTextColor(if (i == cur) Color.BLACK else Color.WHITE)
+                          t.background = if (i == cur) rounded(Color.WHITE, 11) else null
+                      }
+                  }
+                  tvs.forEachIndexed { i, t ->
+                      t.setOnClickListener {
+                          p.edit().putInt(key, i).apply()
+                          refresh()
+                          changed()
+                      }
+                      row.addView(t)
+                  }
+                  refresh()
+                  return row
+              }
+
+              private fun seek(label: String, key: String, lo: Int, hi: Int, def: Float, unit: String): LinearLayout {
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val tv = TextView(this).apply { setTextColor(c(0xFFE5E7EB)); textSize = 14f }
+                  val cur = p.getFloat(key, def)
+                  fun upd(v: Float) { tv.text = "$label: ${v.toInt()}$unit" }
+                  upd(cur)
+                  val sb = SeekBar(this).apply {
+                      max = hi - lo
+                      progress = (cur - lo).toInt().coerceIn(0, hi - lo)
+                      progressTintList = ColorStateList.valueOf(Color.WHITE)
+                      thumbTintList = ColorStateList.valueOf(Color.WHITE)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, prog: Int, fromUser: Boolean) {
+                              val v = (prog + lo).toFloat()
+                              upd(v)
+                              if (fromUser) {
+                                  p.edit().putFloat(key, v).apply()
+                                  changed()
+                              }
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  }
+                  box.addView(tv)
+                  box.addView(sb)
+                  return box
+              }
+
+              private fun swatches(): LinearLayout {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+                  val views = THEMES.mapIndexed { i, cols ->
+                      View(this).apply {
+                          layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                              marginStart = dp(6); marginEnd = dp(6)
+                          }
+                          setOnClickListener {
+                              p.edit().putInt("theme", i).apply()
+                              refreshSwatches(row)
+                              changed()
+                          }
+                          tag = cols
+                      }
+                  }
+                  views.forEach { row.addView(it) }
+                  refreshSwatches(row)
+                  return row
+              }
+
+              private fun refreshSwatches(row: LinearLayout) {
+                  val cur = p.getInt("theme", 0)
+                  for (i in 0 until row.childCount) {
+                      val v = row.getChildAt(i)
+                      @Suppress("UNCHECKED_CAST")
+                      val cols = v.tag as IntArray
+                      v.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, cols).apply {
+                          shape = GradientDrawable.OVAL
+                          setStroke(dp(if (i == cur) 3 else 1), if (i == cur) Color.WHITE else c(0x55FFFFFF))
+                      }
+                  }
+              }
+
+              private fun switchRow(text: String, key: String, def: Boolean): Switch =
+                  Switch(this).apply {
+                      this.text = text
+                      setTextColor(Color.WHITE)
+                      textSize = 15f
+                      isChecked = p.getBoolean(key, def)
+                      setPadding(0, dp(6), 0, dp(6))
+                      setOnCheckedChangeListener { _, on ->
+                          p.edit().putBoolean(key, on).apply()
+                          changed()
+                      }
+                  }
+
+              private fun button(text: String, filled: Boolean, onClick: () -> Unit): TextView =
+                  TextView(this).apply {
+                      this.text = text
+                      gravity = Gravity.CENTER
+                      textSize = 16f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(if (filled) Color.BLACK else Color.WHITE)
+                      background = if (filled) rounded(Color.WHITE, 16) else rounded(Color.TRANSPARENT, 16, c(0x88FFFFFF))
+                      setPadding(0, dp(15), 0, dp(15))
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+                      setOnClickListener { onClick() }
+                  }
+
+              private fun buildUi(): View {
+                  val root = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  }
+                  root.addView(ImageView(this).apply {
+                      setImageResource(R.drawable.bg)
+                      scaleType = ImageView.ScaleType.CENTER_CROP
+                      alpha = 0.55f
+                  }, FrameLayout.LayoutParams(-1, -1))
+                  root.addView(View(this).apply { setBackgroundColor(c(0x88000000)) }, FrameLayout.LayoutParams(-1, -1))
+
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(18), dp(44), dp(18), dp(32))
+                  }
+                  val sv = ScrollView(this).apply { overScrollMode = View.OVER_SCROLL_NEVER }
+                  sv.addView(col)
+                  root.addView(sv, FrameLayout.LayoutParams(-1, -1))
+
+                  col.addView(TextView(this).apply {
+                      text = "الساعة العائمة"
+                      textSize = 28f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setTextColor(Color.WHITE)
+                  })
+                  col.addView(TextView(this).apply {
+                      text = "ساعة تظهر فوق كل التطبيقات حتى تغلقها"
+                      textSize = 14f
+                      setTextColor(c(0xFFAEB6C4))
+                  })
+
+                  previewTime = TextView(this).apply {
+                      textSize = 50f
+                      typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      layoutDirection = View.LAYOUT_DIRECTION_LTR
+                      fontFeatureSettings = "tnum"
+                  }
+                  previewSub = TextView(this).apply {
+                      textSize = 15f
+                      setTextColor(c(0xFFCBD2DC))
+                      gravity = Gravity.CENTER
+                  }
+                  val prev = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, dp(18), 0, dp(18))
+                      background = rounded(c(0x33000000), 24, c(0x26FFFFFF))
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) }
+                  }
+                  prev.addView(previewTime, LinearLayout.LayoutParams(-1, -2))
+                  prev.addView(previewSub, LinearLayout.LayoutParams(-1, -2))
+                  col.addView(prev)
+
+                  // الدولة
+                  val names = COUNTRIES.map { it.name }
+                  val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, names) {
+                      override fun getView(pos: Int, v: View?, parent: ViewGroup): View {
+                          val t = super.getView(pos, v, parent) as TextView
+                          t.setTextColor(Color.WHITE); t.textSize = 17f
+                          return t
+                      }
+                      override fun getDropDownView(pos: Int, v: View?, parent: ViewGroup): View {
+                          val t = super.getDropDownView(pos, v, parent) as TextView
+                          t.setTextColor(Color.WHITE); t.textSize = 16f
+                          t.setBackgroundColor(c(0xFF1B1F27))
+                          t.setPadding(dp(16), dp(12), dp(16), dp(12))
+                          return t
+                      }
+                  }
+                  adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                  val spinner = Spinner(this).apply {
+                      this.adapter = adapter
+                      setSelection(p.getInt("country", 0))
+                      setPopupBackgroundDrawable(ColorDrawable(c(0xFF1B1F27)))
+                      onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                          override fun onItemSelected(parent: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                              if (pos != p.getInt("country", 0)) {
+                                  p.edit().putInt("country", pos).apply()
+                                  changed()
+                              }
+                          }
+                          override fun onNothingSelected(parent: AdapterView<*>?) {}
+                      }
+                  }
+                  col.addView(card("الدولة", spinner))
+
+                  col.addView(card("التوقيت", segmented(listOf("تلقائي", "صيفي", "شتوي"), "mode")))
+                  col.addView(card("شكل الساعة", segmented(listOf("مستطيل", "كبسولة", "دائرة"), "shape")))
+                  col.addView(card("اللون", swatches()))
+
+                  val sliders = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  sliders.addView(seek("الحجم", "size", 90, 380, 170f, ""))
+                  sliders.addView(View(this), LinearLayout.LayoutParams(-1, dp(10)))
+                  sliders.addView(seek("الشفافية", "alpha", 30, 100, 90f, "%"))
+                  sliders.addView(TextView(this).apply {
+                      text = "تلميح: يمكنك تكبير الساعة وتصغيرها بإصبعين وتحريكها بالسحب."
+                      textSize = 12f
+                      setTextColor(c(0xFF9AA3B2))
+                      setPadding(0, dp(10), 0, 0)
+                  })
+                  col.addView(card("الحجم والشفافية", sliders))
+
+                  val sw = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  sw.addView(switchRow("نظام 24 ساعة", "h24", true))
+                  sw.addView(switchRow("إظهار الثواني", "seconds", true))
+                  sw.addView(switchRow("شعار في خلفية الساعة", "logo", true))
+                  col.addView(card("خيارات", sw))
+
+                  col.addView(button("تشغيل الساعة العائمة", true) { startClock() })
+                  col.addView(button("إيقاف الساعة", false) { stopClock() })
+                  return root
+              }
+          }
+          EOF_5
+          mkdir -p app/src/main/res/drawable
+          base64 -d > app/src/main/res/drawable/bg.webp <<'EOF_6'
+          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
+          EOF_6
+          mkdir -p .
+          cat > build.gradle.kts <<'EOF_7'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_7
+          mkdir -p .
+          cat > gradle.properties <<'EOF_8'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          EOF_8
+          mkdir -p .
+          cat > settings.gradle.kts <<'EOF_9'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FloatingClock"
+          include(":app")
+          EOF_9
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatingClock-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
