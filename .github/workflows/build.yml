@@ -322,7 +322,7 @@ jobs:
                       "إيقاف الساعة", stop
                   ).build()
                   val n = Notification.Builder(this, CHANNEL)
-                      .setSmallIcon(android.R.drawable.ic_menu_recent_events)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                       .setContentTitle("الساعة العائمة تعمل")
                       .setContentText("اضغط «إيقاف الساعة» لإغلاقها")
                       .setContentIntent(open)
